@@ -107,7 +107,7 @@ struct PhoneSetup: View {
                             Button("Other controls",systemImage:"slider.horizontal.3") { tools = true }
                         }
                         if model.hasSession || model.localConnection.status == .connected {
-                            Button("Disconnect",systemImage:"power",role:.destructive) { disconnect() }
+                            Button("Disconnect phone",systemImage:"power",role:.destructive) { disconnect() }
                         }
                         if !model.devices.isEmpty {
                             Button("Pair again",systemImage:"arrow.clockwise") { begin(forcePair:true) }
@@ -144,7 +144,7 @@ struct PhoneSetup: View {
         case .welcome, .starting:
             VStack(spacing:18) {
                 item("network","Local network","Tap Allow so Skydive can find this iPhone.")
-                item("shield","VPN configuration","Tap Allow to connect Skydive to this phone. This can replace another active VPN. Your regular internet traffic stays outside Skydive.")
+                item("shield","LocalDevVPN","Start LocalDevVPN separately with Device IP 10.7.0.1/32 and Tunnel IP 10.7.1.1/32. Stop that VPN in its own app when finished.")
             }.card()
         case .pair, .pairing:
             if let code = model.pairingCode, stage == .pairing {
@@ -212,7 +212,6 @@ struct PhoneSetup: View {
 
     private func disconnect() {
         work?.cancel()
-        model.localConnection.disconnect()
         stage = .welcome
         work = Task { await model.stop() }
     }
@@ -226,7 +225,7 @@ struct PhoneSetup: View {
             guard !Task.isCancelled else { return }
             do { try await model.localConnection.connect(displayName:"Skydive") }
             catch {
-                if !Task.isCancelled { fail("Allow Skydive to add a VPN configuration. If another VPN is active, pause it first.") }
+                if !Task.isCancelled { fail("Turn on LocalDevVPN and check the Device IP (10.7.0.1). Return to Skydive and retry.") }
                 return
             }
             guard !Task.isCancelled else { return }
