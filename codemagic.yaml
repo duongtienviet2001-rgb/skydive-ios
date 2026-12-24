@@ -1,0 +1,23 @@
+workflows:
+  skydive-unsigned-ios:
+    name: Skydive - Unsigned iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: "27.2"
+    scripts:
+      - name: Prepare tools and build unsigned IPA
+        script: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          if ! command -v rg >/dev/null; then brew install ripgrep; fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          xcodebuild -version
+          bash Scripts/build-macos.sh
+    artifacts:
+      - .build/cell-use-demo-unsigned.ipa
