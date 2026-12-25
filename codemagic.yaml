@@ -1,6 +1,6 @@
 workflows:
-  skydive-unsigned-ios:
-    name: Skydive - Unsigned iOS IPA
+  astra-lab-unsigned-ios:
+    name: Astra Lab - Unsigned iOS IPA
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
@@ -19,5 +19,6 @@ workflows:
           export PATH="$HOME/.cargo/bin:$PATH"
           xcodebuild -version
           bash Scripts/build-macos.sh
+          mv .build/cell-use-demo-unsigned.ipa .build/astra-lab-unsigned.ipa
     artifacts:
-      - .build/cell-use-demo-unsigned.ipa
+      - .build/astra-lab-unsigned.ipa
