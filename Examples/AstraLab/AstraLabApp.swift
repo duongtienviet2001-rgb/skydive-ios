@@ -1,4 +1,4 @@
-// Astra Lab — local-only supervised experiment.
+// ASTRA 0.2 — modified from the local-only prototype. Original UI and agent.
 // Uses Apache-2.0 cell-use transport APIs; see NOTICE and THIRD_PARTY_NOTICES.md.
 import SwiftUI
 import UIKit
@@ -14,43 +14,7 @@ import DeviceHubTransport
 import PhoneProbeCore
 import CellUse
 import CellUseRuntime
-import Vision
-
-// The only allowed input is one tap of the key 7 on a recognized Calculator
-// digit grid showing 0. A new observation must verify the resulting 7.
-// No arbitrary coordinates, account sign-in, Internet AI, or external commands.
-actor CalculatorTrial: PhoneAgent {
-    private var before: Data?
-    private var after: Data?
-
-    func nextAction(for observation: PhoneObservation) async throws -> PhoneDecision {
-        try Task.checkCancellation()
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = false
-        try VNImageRequestHandler(data: observation.screenshotPNG, options: [:]).perform([request])
-        try Task.checkCancellation()
-        let tokens = (request.results ?? []).compactMap { item -> ScreenText? in
-            guard let candidate = item.topCandidates(1).first, candidate.confidence >= 0.70 else { return nil }
-            return ScreenText(candidate.string, x: Double(item.boundingBox.midX),
-                              y: Double(1 - item.boundingBox.midY))
-        }
-        guard let screen = CalculatorScreen.detect(tokens) else {
-            return PhoneDecision(observation: observation, action: .wait(seconds: 0.8))
-        }
-        if observation.acceptedInputCount == 0 && screen.display == "0" {
-            before = observation.screenshotPNG
-            return PhoneDecision(observation: observation, action: .tap(x: screen.sevenX, y: screen.sevenY))
-        }
-        if observation.acceptedInputCount == 1 && screen.display == "7" {
-            after = observation.screenshotPNG
-            return PhoneDecision(observation: observation, action: .finish)
-        }
-        return PhoneDecision(observation: observation, action: .wait(seconds: 0.8))
-    }
-
-    func evidence() -> (Data?, Data?) { (before, after) }
-}
+import CoreGraphics
 
 @MainActor @Observable
 final class AstraLabModel {
@@ -68,9 +32,11 @@ final class AstraLabModel {
     private(set) var portrait = false
     private(set) var armed = false
     private(set) var report: PhoneActionRunner.Snapshot?
-    private(set) var beforeImage: Data?
-    private(set) var afterImage: Data?
-    private(set) var passed = false
+    private(set) var response = ""
+    private(set) var requests = 0
+    private(set) var extendedBackground = false
+    private(set) var preview: UIImage?
+    private(set) var isRunning = false
 
     @ObservationIgnored private var client: DeviceHubClient?
     @ObservationIgnored private let discovery = AvailabilityObserver<[DeviceSummary]>()
@@ -80,7 +46,12 @@ final class AstraLabModel {
     @ObservationIgnored private var eventsTask: Task<Void,Never>?
     @ObservationIgnored private var framesTask: Task<Void,Never>?
     @ObservationIgnored private var armTimeout: Task<Void,Never>?
-    @ObservationIgnored private var trial: CalculatorTrial?
+    @ObservationIgnored private var agent: AstraVisionAgent?
+    @ObservationIgnored private let backgroundJob = AstraBackgroundRun()
+    @ObservationIgnored private var launchTask: Task<Void,Never>?
+    @ObservationIgnored private var latestImage: CGImage?
+    @ObservationIgnored private var runReady = false
+    @ObservationIgnored private var runBudget = 12
     @ObservationIgnored private var runtime: CellUseRuntime?
     @ObservationIgnored private var background = false
     @ObservationIgnored private var lease: UIBackgroundTaskIdentifier = .invalid
@@ -89,7 +60,7 @@ final class AstraLabModel {
 
     var busy: Bool { preparing || pairing || connecting || closing }
     var canArm: Bool {
-        connected && inputReady && portrait && frameCount > 0 && !busy && !armed && runtime == nil
+        connected && inputReady && portrait && frameCount > 0 && !busy && !armed && !isRunning && runtime == nil
     }
 
     func prepare() async {
@@ -221,8 +192,12 @@ final class AstraLabModel {
                         self.frameCount += 1
                         self.portrait = frame.metadata.orientation == .portrait
                         self.latestFrameDate = frame.metadata.receivedAt
-                        // Outside an explicitly armed test, discard screenshot content.
-                        if self.background { self.runtime?.receive(frame, inputReady: self.inputReady) }
+                        if self.background {
+                            self.latestImage = nil
+                            self.runtime?.receive(frame, inputReady: self.inputReady)
+                        } else if !self.armed {
+                            self.latestImage = frame.image
+                        }
                     }
                 }
             } catch {
@@ -232,54 +207,124 @@ final class AstraLabModel {
         }
     }
 
-    func arm() {
+    func capturePreview() {
+        guard connected, !armed, !background, let latestImage,
+              (0...2).contains(Date().timeIntervalSince(latestFrameDate)) else {
+            status = "Chưa có ảnh mới để xem."; return
+        }
+        preview = UIImage(cgImage: latestImage)
+    }
+
+    func clearPreview() { preview = nil }
+
+    func arm(goal: String, provider: AstraProvider, modelID: String, readOnly: Bool,
+             goHome: Bool, budget: Int) {
         guard canArm, (0...2).contains(Date().timeIntervalSince(latestFrameDate)) else {
-            status = "Ảnh màn hình chưa đủ mới. Chờ thêm rồi thử lại."; return
+            status = "Ảnh hoặc cảm ứng chưa sẵn sàng."; return
+        }
+        let taskGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelName = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !taskGoal.isEmpty, taskGoal.count <= 1000, !modelName.isEmpty,
+              modelName.count <= 100, (4...30).contains(budget),
+              let key = AstraSecrets.read(provider), !key.isEmpty else {
+            status = "Nhập yêu cầu, model và lưu khóa API trước."; return
         }
         clearEvidence()
-        armed = true
-        status = "Trong 12 giây, mở Máy tính ở chế độ thường, xóa về 0 và giữ nguyên. Không chạm vào màn hình."
+        preview = nil; latestImage = nil
+        armed = true; runReady = false; runBudget = budget
+        status = "Đang chuẩn bị phiên có giám sát."
         let id = generation
+        let newAgent = AstraVisionAgent(provider:provider, key:key, model:modelName,
+            goal:taskGoal, readOnly:readOnly, limit:budget) { [weak self] detail, count in
+            await self?.agentProgress(detail, count:count, generation:id)
+        }
+        agent = newAgent
+        backgroundJob.request(onReady: { [weak self] extended in
+            guard let self, self.generation == id, self.armed else { return }
+            self.extendedBackground = extended
+            self.runReady = true
+            self.status = extended ? "Đã có phiên nền hữu hạn." : "iOS chỉ cấp thời gian nền ngắn. Phiên có thể dừng sớm."
+            if self.background {
+                if !extended { self.beginLease() }
+                self.startAgent()
+            } else {
+                self.leaveApp(goHome:goHome, generation:id)
+            }
+        }, onExpire: { [weak self] in
+            guard let self, self.generation == id else { return }
+            self.status = "iOS kết thúc phiên nền. Không gửi lại thao tác."
+            if let runtime = self.runtime { runtime.cancel("backgroundExpired") }
+            else { Task { await self.disconnect(keepEvidence:true,preserveStatus:true) } }
+        })
+    }
+
+    private func agentProgress(_ detail: String, count: Int, generation id: UUID) {
+        guard generation == id, armed, background else { return }
+        status = detail; requests = count
+        backgroundJob.update(done:count,total:runBudget)
+    }
+
+    private func leaveApp(goHome: Bool, generation id: UUID) {
+        status = goHome ? "Đang gửi Home. Nếu chưa thoát, tự vuốt về Home." :
+            "Chuyển sang ứng dụng cần điều khiển trong 15 giây."
+        if goHome, let session {
+            launchTask = Task { [weak self] in
+                do { try await session.command(.buttonTap(.home)) }
+                catch {
+                    guard let self, self.generation == id, !self.background else { return }
+                    self.status = "Home chưa được nhận. Mày tự vuốt về màn hình chính trong 15 giây."
+                }
+            }
+        }
         armTimeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            do { try await Task.sleep(for:.seconds(15)) } catch { return }
             guard let self, self.generation == id, self.armed, self.runtime == nil else { return }
-            self.status = "Hết thời gian chuyển sang Máy tính. Không gửi thao tác."
-            await self.disconnect(keepEvidence: false, preserveStatus: true)
+            self.status = "Chưa chuyển ra ngoài ASTRA. Không gửi ảnh hay lệnh AI."
+            await self.disconnect(keepEvidence:true,preserveStatus:true)
         }
     }
 
     func scene(_ phase: ScenePhase) {
         if phase == .background {
             background = true
-            if pairing || connecting || connected { beginLease() }
-            if armed && runtime == nil { startTrial() }
-            else if connected && runtime == nil {
-                Task { await disconnect(keepEvidence: true) }
+            latestImage = nil; preview = nil
+            if pairing || connecting || connected, !backgroundJob.running { beginLease() }
+            if armed && runReady && runtime == nil { startAgent() }
+            else if connected && !armed && runtime == nil {
+                Task { await disconnect(keepEvidence:true) }
             }
-        } else if phase == .active {
+        } else if phase == .active || phase == .inactive {
             let wasBackground = background
             background = false
-            endLease()
             if wasBackground && runtime != nil {
-                status = "Đã quay lại Astra Lab: dừng phép thử."
+                status = "Đã trở lại ASTRA. Dừng quan sát và điều khiển."
                 runtime?.cancel("returnedToForeground")
+            } else if wasBackground && armed {
+                Task { await disconnect(keepEvidence:true) }
             }
-            if ready && !closing { discover() }
+            if phase == .active {
+                endLease()
+                if ready && !closing { discover() }
+            }
         }
     }
 
-    private func startTrial() {
-        guard background, armed, let session, inputReady else {
-            Task { await disconnect(keepEvidence: true) }; return
+    private func startAgent() {
+        guard background, armed, runReady, let session, let agent, inputReady else {
+            status = "Chưa có kênh cảm ứng khi bắt đầu phiên."
+            Task { await disconnect(keepEvidence:true,preserveStatus:true) }; return
         }
         armTimeout?.cancel()
-        let agent = CalculatorTrial()
-        trial = agent
+        isRunning = true
         var config = PhoneActionRunner.Configuration()
-        config.maximumTaps = 1; config.maximumInputs = 1; config.maximumDecisions = 8
-        config.initialDelay = 4; config.runTimeout = 19
+        config.maximumTaps = runBudget; config.maximumInputs = runBudget
+        config.maximumDecisions = runBudget + 1
+        config.initialDelay = 2.5; config.runTimeout = extendedBackground ? 180 : 24
+        config.decisionTimeout = 28; config.maximumDecisionFrameAge = 29
+        config.frameTimeout = 10; config.afterTapDelay = 1.1
         let id = generation
-        let run = CellUseRuntime(runID: id, session: session, agent: agent, configuration: config)
+        let run = CellUseRuntime(runID:id, session:session, agent:agent,
+                                 configuration:config, requireMatchingScreen:true)
         runtime = run
         run.onUpdate = { [weak self] snapshot in
             guard let self, self.generation == id else { return }
@@ -288,16 +333,20 @@ final class AstraLabModel {
         run.onEnded = { [weak self] in
             Task { @MainActor in
                 guard let self, self.generation == id else { return }
-                let (before, after) = await agent.evidence()
+                let result = await agent.result()
                 guard self.generation == id else { return }
-                self.passed = self.report?.status == .completed && self.report?.acceptedTapCount == 1 && before != nil && after != nil
-                if self.passed {
-                    self.beforeImage = before; self.afterImage = after
-                    self.status = "Đã xác minh: màn hình Máy tính từ 0 thành 7 sau một lần chạm."
+                self.requests = result.requests
+                let completed = self.report?.status == .completed && result.claimedFinished && !result.stopped
+                self.response = result.message
+                if completed {
+                    self.status = "AI báo đã xong. Kiểm tra kết quả trên ứng dụng đích."
+                } else if self.report?.status == .completed && result.stopped {
+                    self.status = result.message
                 } else {
-                    self.status = "Chưa xác minh được 0 → 7. Không tự thử lại. Lý do: \(self.report?.stopReason ?? "thiếu kết quả")"
+                    self.status = "Phiên đã dừng: \(self.report?.stopReason ?? "thiếu kết quả"). Không tự gửi lại lệnh."
                 }
-                await self.disconnect(keepEvidence: true, preserveStatus: true)
+                self.backgroundJob.finish(success:completed)
+                await self.disconnect(keepEvidence:true,preserveStatus:true)
             }
         }
         run.start()
@@ -307,10 +356,11 @@ final class AstraLabModel {
         guard !closing else { return }
         closing = true
         generation = UUID()
-        armTimeout?.cancel(); pairingTask?.cancel(); connectTask?.cancel()
+        armTimeout?.cancel(); pairingTask?.cancel(); connectTask?.cancel(); launchTask?.cancel()
         eventsTask?.cancel(); framesTask?.cancel()
         runtime?.cancel("stopped", notify: false)
-        runtime = nil; trial = nil; armed = false
+        runtime = nil; agent = nil; armed = false; isRunning = false; runReady = false
+        backgroundJob.finish(success:false); latestImage = nil; preview = nil
         code = nil; pairing = false; connecting = false
         let previous = session
         session = nil; connected = false; inputReady = false; portrait = false
@@ -323,15 +373,15 @@ final class AstraLabModel {
     }
 
     func clearEvidence() {
-        beforeImage = nil; afterImage = nil; report = nil; passed = false
+        response = ""; requests = 0; report = nil; preview = nil; extendedBackground = false
     }
 
     private func beginLease() {
         guard lease == .invalid else { return }
-        lease = UIApplication.shared.beginBackgroundTask(withName: "Astra Lab supervised test") { [weak self] in
+        lease = UIApplication.shared.beginBackgroundTask(withName: "ASTRA active session") { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                self.status = "iOS đã hết thời gian chạy nền. Phiên thử bị dừng."
+                self.status = "iOS đã hết thời gian chạy nền. Phiên đã dừng."
                 await self.disconnect(keepEvidence: true, preserveStatus: true)
             }
         }
@@ -357,113 +407,217 @@ struct AstraLabApp: App {
 struct AstraLabView: View {
     @State private var model = AstraLabModel()
     @Environment(\.scenePhase) private var phase
-    private let accent = Color(red: 0.42, green: 0.89, blue: 0.78)
+    @AppStorage("astra.provider.v2") private var provider = AstraProvider.gemini
+    @AppStorage("astra.model.v2") private var modelID = "gemini-3.8-flash"
+    @State private var keyDraft = ""
+    @State private var keyReady = false
+    @State private var keyMessage = ""
+    @State private var goal = ""
+    @State private var readOnly = false
+    @State private var goHome = true
+    @State private var budget = 12
+    @State private var consent = false
+    @State private var showSettings = false
+    @State private var showPreview = false
+    private let accent = Color(red:0.47,green:0.76,blue:1)
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("ASTRA").font(.system(size: 35, weight: .heavy, design: .monospaced))
-                        Text("Phòng thử nghiệm nội bộ").font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "scope").font(.system(size: 36, weight: .light)).foregroundStyle(accent)
-                }
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Kết nối iPhone").font(.headline)
-                    HStack {
-                        Label(model.connected ? "Đã kết nối" : "Chưa kết nối", systemImage: "link")
-                        Spacer()
-                        Text("Ảnh: \(model.frameCount)").monospacedDigit()
-                    }.font(.subheadline)
-                    HStack {
-                        Label(model.inputReady ? "Cảm ứng sẵn sàng" : "Chờ cảm ứng",
-                              systemImage: model.inputReady ? "checkmark.circle" : "circle.dotted")
-                        Spacer()
-                        Text("Nội bộ").foregroundStyle(accent)
-                    }.font(.subheadline)
-                    Text(model.status).font(.subheadline).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !model.connected {
-                        Button(model.ready ? "Tìm lại thiết bị" : "Bắt đầu kết nối") {
-                            Task { await model.prepare() }
-                        }.buttonStyle(.borderedProminent).disabled(model.busy)
-                        if model.ready {
-                            Button("Ghép đôi iPhone") { model.pair() }
-                                .buttonStyle(.bordered).disabled(model.busy)
-                            if let code = model.code {
-                                Text(code).font(.system(size: 36, weight: .bold, design: .monospaced))
-                                    .privacySensitive()
-                                Text("Cài đặt → Quyền riêng tư & Bảo mật → Chế độ nhà phát triển → Ghép đôi Astra Lab. Nhập mã trên chính iPhone này.")
-                                    .font(.caption)
-                            }
-                            ForEach(model.devices) { device in
-                                Button {
-                                    model.connect(device)
-                                } label: {
-                                    HStack {
-                                        Text(device.name)
-                                        Spacer()
-                                        Text(device.reachability == .reachable ? "Kết nối" : "Đang tìm")
-                                    }.font(.subheadline)
-                                }.buttonStyle(.bordered).disabled(model.busy || device.reachability != .reachable)
-                            }
+        NavigationStack {
+            ScrollView {
+                VStack(alignment:.leading,spacing:20) {
+                    HStack(alignment:.center) {
+                        VStack(alignment:.leading,spacing:4) {
+                            Text("ASTRA").font(.system(size:38,weight:.bold,design:.rounded))
+                                .tracking(2)
+                            Text("Điều khiển iPhone").font(.subheadline).foregroundStyle(.secondary)
                         }
+                        Spacer()
+                        Button { showSettings = true } label: {
+                            Image(systemName:"slider.horizontal.3").font(.title2)
+                                .padding(12).background(.thinMaterial,in:Circle())
+                        }.accessibilityLabel("Cài đặt AI").disabled(model.armed)
                     }
-                    if model.busy { ProgressView() }
-                }.panel()
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Phép thử: Máy tính 0 → 7").font(.headline)
-                    Text("Chỉ chạy một lần chạm khi đọc được đầy đủ bàn phím số và màn hình đang là 0. Sau đó đọc lại kết quả. Không dùng trong ứng dụng ngân hàng hay màn hình riêng tư.")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                    Button("Chạy thử trên Máy tính") { model.arm() }
-                        .buttonStyle(.borderedProminent).disabled(!model.canArm)
-                    if model.armed { Text("Mở Máy tính ngay, chờ khoảng 20 giây rồi quay lại.").foregroundStyle(accent) }
-                    if let report = model.report {
-                        Text("Thao tác được xác nhận: \(report.acceptedTapCount) / 1").font(.subheadline)
+                    connectionPanel
+                    controlPanel
+                    if model.report != nil || !model.response.isEmpty || model.requests > 0 {
+                        resultPanel
                     }
-                    if model.passed, let before = model.beforeImage, let after = model.afterImage {
-                        Text("Đã xác minh kết quả").font(.headline).foregroundStyle(accent)
-                        HStack(alignment: .top, spacing: 12) {
-                            evidenceImage(before, title: "Trước")
-                            evidenceImage(after, title: "Sau")
-                        }
-                        Button("Xóa ảnh thử nghiệm") { model.clearEvidence() }.buttonStyle(.bordered)
+                    Button(role:.destructive) {
+                        consent = false; Task { await model.disconnect() }
+                    } label: {
+                        Label("Dừng và ngắt kết nối",systemImage:"stop.circle.fill")
+                            .frame(maxWidth:.infinity)
+                    }.buttonStyle(.bordered).disabled(model.closing || model.preparing)
+                    Text("0.2 · Không sử dụng tài khoản Skydive. Ảnh gửi trực tiếp đến API đã chọn khi chạy phiên. Không lưu ảnh trên đĩa.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(22)
+            }
+            .background(Color(red:0.045,green:0.065,blue:0.105))
+            .preferredColorScheme(.dark)
+            .tint(accent)
+            .onChange(of:phase) { _, value in model.scene(value) }
+            .onAppear { keyReady = AstraSecrets.read(provider) != nil }
+            .onChange(of:provider) { _, value in
+                modelID = value.defaultModel; keyDraft = ""; keyMessage = ""; consent = false
+                keyReady = AstraSecrets.read(value) != nil
+            }
+            .sheet(isPresented:$showSettings,onDismiss:{ keyDraft = ""; consent = false }) { settings }
+            .sheet(isPresented:$showPreview,onDismiss:{ model.clearPreview() }) {
+                VStack(spacing:14) {
+                    HStack {
+                        Text("Ảnh trực tiếp từ kênh thiết bị").font(.headline)
+                        Spacer()
+                        Button("Đóng") { showPreview = false }
                     }
-                }.panel()
-                Button(role: .destructive) {
-                    Task { await model.disconnect() }
-                } label: {
-                    Label("Dừng và ngắt kết nối", systemImage: "stop.circle")
-                        .frame(maxWidth: .infinity)
-                }.buttonStyle(.bordered).disabled(model.closing || model.preparing)
-                Text("Bản 0.1 · Không đăng nhập ChatGPT, không gửi ảnh cho mô hình AI. Ảnh kết quả chỉ lưu trong RAM và mất khi thoát hẳn ứng dụng.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }.padding(22)
+                    if let image = model.preview {
+                        Image(uiImage:image).resizable().scaledToFit().privacySensitive()
+                    } else { Text("Không có ảnh mới.") }
+                    Text("Chỉ hiển thị trong RAM, không gửi tới AI.").font(.caption)
+                }.padding().preferredColorScheme(.dark)
+            }
         }
-        .background(Color(red: 0.055, green: 0.09, blue: 0.11).ignoresSafeArea())
-        .preferredColorScheme(.dark)
-        .tint(accent)
-        .onChange(of: phase) { _, value in model.scene(value) }
     }
 
-    @ViewBuilder private func evidenceImage(_ data: Data, title: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.caption)
-            if let image = UIImage(data: data) {
-                Image(uiImage: image).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 12))
-                    .privacySensitive()
+    private var connectionPanel: some View {
+        VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Text("Thiết bị").font(.headline)
+                Spacer()
+                Text(model.connected ? "Đã kết nối" : "Chưa kết nối")
+                    .font(.caption.weight(.semibold)).foregroundStyle(model.connected ? Color.green : Color.gray)
             }
-        }.frame(maxWidth: .infinity)
+            HStack {
+                Label(model.inputReady ? "Cảm ứng sẵn sàng" : "Chờ cảm ứng",
+                      systemImage:model.inputReady ? "checkmark.circle" : "circle.dotted")
+                Spacer()
+                Text("\(model.frameCount) ảnh").monospacedDigit()
+            }.font(.subheadline)
+            Text(model.status).font(.subheadline).foregroundStyle(.secondary)
+                .fixedSize(horizontal:false,vertical:true)
+            if !model.connected {
+                Button(model.ready ? "Tìm lại thiết bị" : "Bắt đầu kết nối") {
+                    Task { await model.prepare() }
+                }.buttonStyle(.borderedProminent).disabled(model.busy)
+                if model.ready {
+                    if let code = model.code {
+                        Text(code).font(.system(size:34,weight:.bold,design:.monospaced)).privacySensitive()
+                        Text("Cài đặt → Quyền riêng tư & Bảo mật → Chế độ nhà phát triển. Nhập mã ghép đôi trên iPhone.")
+                            .font(.caption)
+                    }
+                    ForEach(model.devices) { device in
+                        Button { model.connect(device) } label: {
+                            HStack {
+                                Text(device.name); Spacer()
+                                Text(device.reachability == .reachable ? "Kết nối" : "Đang tìm")
+                            }
+                        }.buttonStyle(.bordered).disabled(model.busy || device.reachability != .reachable)
+                    }
+                    Button("Ghép đôi iPhone") { model.pair() }.buttonStyle(.bordered).disabled(model.busy)
+                }
+            } else if !model.armed {
+                Button("Xem ảnh kênh màn hình") {
+                    model.capturePreview()
+                    if model.preview != nil { showPreview = true }
+                }.buttonStyle(.bordered)
+            }
+            if model.busy { ProgressView() }
+        }.panel()
+    }
+
+    private var controlPanel: some View {
+        VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Text("Yêu cầu ASTRA").font(.headline)
+                Spacer()
+                Button(provider.title) { showSettings = true }.font(.subheadline)
+                    .disabled(model.armed)
+            }
+            if !keyReady {
+                Button("Thiết lập khóa API riêng") { showSettings = true }.buttonStyle(.bordered)
+            }
+            TextField("Ví dụ: mở Máy tính rồi bấm 7",text:$goal,axis:.vertical)
+                .lineLimit(3...5).padding(12)
+                .background(.black.opacity(0.25),in:RoundedRectangle(cornerRadius:12))
+                .disabled(model.armed)
+            Toggle("Chỉ quan sát, không thao tác",isOn:$readOnly).disabled(model.armed)
+            Toggle("Bắt đầu từ màn hình chính",isOn:$goHome).disabled(model.armed)
+            Stepper("Ngân sách phiên: \(budget) ảnh",value:$budget,in:4...30,step:2)
+                .font(.subheadline).disabled(model.armed)
+            Text("Tăng số ảnh có thể tăng chi phí API. Không phải hạn mức theo giờ hoặc tuần.")
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle(isOn:$consent) {
+                Text("Đồng ý gửi ảnh đang thấy đến \(provider.title) trong phiên này.")
+                    .font(.subheadline)
+            }.disabled(model.armed)
+            Button {
+                model.arm(goal:goal,provider:provider,modelID:modelID,readOnly:readOnly,
+                          goHome:goHome,budget:budget)
+                consent = false
+            } label: {
+                Label(model.armed ? "Phiên đang chuẩn bị" : "Bắt đầu",systemImage:"play.fill")
+                    .font(.headline).frame(maxWidth:.infinity).padding(.vertical,6)
+            }.buttonStyle(.borderedProminent)
+                .disabled(!model.canArm || !keyReady || goal.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || !consent)
+            Text("Giữ máy mở khóa. Không nhập mật khẩu hoặc mở ngân hàng/tin nhắn riêng tư trong phiên. Quay về ASTRA để dừng.")
+                .font(.caption).foregroundStyle(.secondary)
+        }.panel()
+    }
+
+    private var resultPanel: some View {
+        VStack(alignment:.leading,spacing:10) {
+            Text("Kết quả phiên").font(.headline)
+            Text("Yêu cầu API đã thử: \(model.requests)")
+            if let report = model.report {
+                Text("Lệnh được kênh thiết bị nhận: \(report.acceptedInputCount)")
+                if let reason = report.stopReason { Text("Mã dừng: \(reason)").font(.caption).foregroundStyle(.secondary) }
+            }
+            if !model.response.isEmpty {
+                Text(model.response).privacySensitive().textSelection(.enabled)
+            }
+            Text("AI tự báo hoàn tất không phải bằng chứng chắc chắn; kiểm tra ứng dụng đích.")
+                .font(.caption).foregroundStyle(.secondary)
+        }.panel()
+    }
+
+    private var settings: some View {
+        NavigationStack {
+            Form {
+                Section("Nhà cung cấp trực tiếp") {
+                    Picker("API",selection:$provider) {
+                        ForEach(AstraProvider.allCases) { item in Text(item.title).tag(item) }
+                    }.pickerStyle(.segmented)
+                    TextField("Mã model hỗ trợ ảnh",text:$modelID)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Text(provider.host).font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Khóa API") {
+                    Text(keyReady ? "Đã lưu trong Keychain" : "Chưa có khóa")
+                    SecureField("Nhập khóa riêng",text:$keyDraft)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
+                    Button("Lưu khóa") {
+                        if AstraSecrets.save(keyDraft,for:provider) {
+                            keyReady = true; keyDraft = ""; keyMessage = "Đã lưu."
+                        } else { keyMessage = "Không lưu được. Kiểm tra khóa." }
+                    }.disabled(keyDraft.isEmpty)
+                    Button("Xóa khóa",role:.destructive) {
+                        AstraSecrets.remove(provider); keyDraft = ""; keyReady = false; keyMessage = "Đã xóa."
+                    }
+                    if !keyMessage.isEmpty { Text(keyMessage).font(.caption) }
+                }
+                Section("Quyền riêng tư") {
+                    Text("Không dùng OpenAI/Google qua trung gian Skydive. Nhà cung cấp API vẫn nhận ảnh, yêu cầu và xử lý theo chính sách của họ. Bộ lọc màn hình nhạy cảm chỉ giảm rủi ro, không bảo đảm phát hiện hết. Không dùng trên màn hình riêng tư.")
+                }
+            }.navigationTitle("Cài đặt AI")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Xong") { showSettings = false } } }
+        }.preferredColorScheme(.dark)
     }
 }
 
 private extension View {
     func panel() -> some View {
-        self.frame(maxWidth: .infinity, alignment: .leading)
-            .padding(18)
-            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
-            .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(Color.white.opacity(0.08)) }
+        self.frame(maxWidth:.infinity,alignment:.leading).padding(18)
+            .background(Color.white.opacity(0.055),in:RoundedRectangle(cornerRadius:20))
+            .overlay { RoundedRectangle(cornerRadius:20).strokeBorder(Color.white.opacity(0.08)) }
     }
 }

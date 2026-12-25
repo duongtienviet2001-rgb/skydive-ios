@@ -7,14 +7,16 @@
   <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
   <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>NSLocalNetworkUsageDescription</key><string>Astra Lab kết nối nội bộ để thử đọc màn hình và chạm phím Máy tính trên iPhone của mày.</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Astra kết nối nội bộ để đọc màn hình và điều khiển iPhone khi bạn bắt đầu phiên.</string>
   <key>NSBonjourServices</key><array>
     <string>_remotepairing-pairable-host._tcp</string>
     <string>_remotepairing._tcp</string>
     <string>_remotepairing-manual-pairing._tcp</string>
   </array>
+  <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>$(PRODUCT_BUNDLE_IDENTIFIER).astra.*</string></array>
+  <key>UIBackgroundModes</key><array><string>processing</string></array>
   <key>UILaunchScreen</key><dict/>
   <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
   <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>

@@ -1,6 +1,6 @@
 workflows:
   astra-lab-unsigned-ios:
-    name: Astra Lab - Unsigned iOS IPA
+    name: ASTRA 0.2 - Unsigned iOS IPA
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
@@ -20,5 +20,7 @@ workflows:
           xcodebuild -version
           bash Scripts/build-macos.sh
           mv .build/cell-use-demo-unsigned.ipa .build/astra-lab-unsigned.ipa
+          (cd .build && zip -0 astra-0.2.zip astra-lab-unsigned.ipa)
     artifacts:
       - .build/astra-lab-unsigned.ipa
+      - .build/astra-0.2.zip

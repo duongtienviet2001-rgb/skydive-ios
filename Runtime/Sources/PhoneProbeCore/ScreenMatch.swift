@@ -1,3 +1,4 @@
+// ASTRA modification: configurable top inset for visual freshness checking.
 import Foundation
 #if canImport(CoreGraphics)
 import CoreGraphics
@@ -40,10 +41,11 @@ public enum ScreenMatch {
     }
 
     #if canImport(CoreGraphics)
-    public static func signature(_ image: CGImage) -> Signature? {
+    public static func signature(_ image: CGImage, topInset: Double = 0.12) -> Signature? {
         // Exclude clock/status indicators and the bottom home indicator.
-        let region = CGRect(x: 0, y: Double(image.height) * 0.12,
-                            width: Double(image.width), height: Double(image.height) * 0.84).integral
+        guard topInset.isFinite, (0...0.25).contains(topInset) else { return nil }
+        let region = CGRect(x: 0, y: Double(image.height) * topInset,
+                            width: Double(image.width), height: Double(image.height) * (0.96 - topInset)).integral
         guard let crop = image.cropping(to: region) else { return nil }
         var pixels = [UInt8](repeating: 0, count: width * height)
         let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in

@@ -1,9 +1,11 @@
+// ASTRA modification: opt-in visual freshness checking before HID delivery.
 import DeviceHubClient
 import DeviceHubCore
 import DeviceHubMedia
 import Foundation
 import ImageIO
 import CellUse
+import PhoneProbeCore
 import UniformTypeIdentifiers
 
 /// Platform adapter: native screenshots and HID delivery, independent of the
@@ -17,6 +19,7 @@ public final class CellUseRuntime {
     private var runner: PhoneActionRunner
     private let agent: any PhoneAgent
     private let session: DeviceSession
+    private let requireMatchingScreen: Bool
     private var agentTask: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var endedNotified = false
@@ -26,10 +29,12 @@ public final class CellUseRuntime {
     public var active: Bool { runner.active || snapshot.status == .idle }
 
     public init(runID: UUID, session: DeviceSession, agent: any PhoneAgent,
-                configuration: PhoneActionRunner.Configuration = .init()) {
+                configuration: PhoneActionRunner.Configuration = .init(),
+                requireMatchingScreen: Bool = false) {
         self.runner = PhoneActionRunner(runID: runID, configuration: configuration)
         self.snapshot = runner.snapshot
         self.session = session; self.agent = agent
+        self.requireMatchingScreen = requireMatchingScreen
     }
 
     public func start(at time: Double = ProcessInfo.processInfo.systemUptime) {
@@ -65,6 +70,7 @@ public final class CellUseRuntime {
         let request = runner.offer(metadata, inputReady: inputReady, now: now)
         publish()
         guard request else { finishIfNeeded(); return }
+        let reference = requireMatchingScreen ? ScreenMatch.signature(frame.image, topInset: 0.055) : nil
         guard let png = Self.encodePNG(frame) else { cancel("screenshotEncodingFailed"); return }
         runner.noteScreenshotBytes(png.count, observationID: metadata.id)
         onObservation?(frame, runner.snapshot)
@@ -83,6 +89,12 @@ public final class CellUseRuntime {
                           latest.image.height == observation.frame.height,
                           (0...self.runner.configuration.maximumFrameAge).contains(Date().timeIntervalSince(latest.metadata.receivedAt)) else {
                         self.cancel("inputContextChanged"); return
+                    }
+                    if self.requireMatchingScreen {
+                        guard let reference, let current = ScreenMatch.signature(latest.image, topInset: 0.055),
+                              ScreenMatch.compare(reference, current).matches else {
+                            self.cancel("screenChangedBeforeInput"); return
+                        }
                     }
                 }
                 let command = self.runner.resolve(decision, now: ProcessInfo.processInfo.systemUptime)
