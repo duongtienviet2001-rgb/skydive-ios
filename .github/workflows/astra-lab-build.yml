@@ -1,0 +1,39 @@
+name: Astra Lab - unsigned IPA
+on:
+  push:
+    branches: [astra-lab]
+    paths:
+      - '.github/workflows/astra-lab-build.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          if ! command -v rg >/dev/null; then brew install ripgrep; fi
+          if ! command -v rustup >/dev/null; then
+            echo "Rustup unavailable on runner"; exit 1
+          fi
+          xcodebuild -version
+      - name: Build and test Astra Lab
+        run: bash Scripts/build-macos.sh
+      - name: Package artifact
+        if: success()
+        run: mv .build/cell-use-demo-unsigned.ipa .build/astra-lab-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: astra-lab-unsigned
+          path: .build/astra-lab-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 3
