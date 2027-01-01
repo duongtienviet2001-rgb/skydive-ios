@@ -12,6 +12,7 @@ import CryptoKit
     private var clients: [NWConnection] = []
     private let events = AsyncThrowingStream<String, Error>.makeStream()
     private var finished = false
+    private var acceptedCallback = false
 
     init() throws {
         let params = NWParameters.tcp
@@ -57,7 +58,7 @@ import CryptoKit
         }
         listener.newConnectionHandler = { [weak self] connection in
             Task { @MainActor in
-                guard let self, !self.finished, self.clients.count < 8 else { connection.cancel(); return }
+                guard let self, !self.finished, !self.acceptedCallback, self.clients.count < 8 else { connection.cancel(); return }
                 self.clients.append(connection)
                 connection.start(queue:.main)
                 self.read(connection,Data())
@@ -71,7 +72,7 @@ import CryptoKit
     private func read(_ connection:NWConnection, _ previous:Data) {
         connection.receive(minimumIncompleteLength:1,maximumLength:8192) { [weak self] bytes,_,complete,error in
             Task { @MainActor in
-                guard let self, !self.finished else { connection.cancel(); return }
+                guard let self, !self.finished, !self.acceptedCallback else { connection.cancel(); return }
                 let data = previous + (bytes ?? Data())
                 guard data.count <= 16384, error == nil else { self.close(connection); return }
                 guard let end = data.range(of:Data("\r\n\r\n".utf8)) else {
@@ -80,13 +81,25 @@ import CryptoKit
                 }
                 let lines = String(decoding:data[..<end.lowerBound],as:UTF8.self).components(separatedBy:"\r\n")
                 let parts = lines[0].split(separator:" ")
+                let hosts = lines.dropFirst().filter { $0.lowercased().hasPrefix("host:") }
                 guard parts.count == 3, parts[0] == "GET",
-                      lines.contains(where:{ $0.lowercased() == "host: 127.0.0.1:1455" }),
-                      let url = URLComponents(string:String(parts[1])), url.path == "/auth/callback",
-                      let fields = url.queryItems, fields.filter({ $0.name == "state" }).map(\.value) == [self.state] else {
+                      parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0",
+                      hosts.count == 1,
+                      hosts.first?.lowercased() == "host: 127.0.0.1:1455",
+                      let url = URLComponents(string:String(parts[1])),
+                      url.scheme == nil, url.host == nil, url.fragment == nil,
+                      url.path == "/auth/callback",
+                      let fields = url.queryItems,
+                      fields.filter({ $0.name == "state" }).map(\.value) == [self.state] else {
                     self.close(connection); return
                 }
-                let code = fields.first(where:{ $0.name == "code" })?.value
+                let codes = fields.filter { $0.name == "code" }
+                let errors = fields.filter { $0.name == "error" }
+                let code = codes.first?.value
+                let validCode = codes.count == 1 && code?.isEmpty == false && errors.isEmpty
+                let validError = codes.isEmpty && errors.count == 1 && errors.first?.value?.isEmpty == false
+                guard validCode || validError else { self.close(connection); return }
+                self.acceptedCallback = true
                 let response = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nReturn to Skydive to finish."
                 connection.send(content:Data(response.utf8),completion:.contentProcessed { _ in connection.cancel() })
                 if let code, !code.isEmpty { self.events.continuation.yield(code) }

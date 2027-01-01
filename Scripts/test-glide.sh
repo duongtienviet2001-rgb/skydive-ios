@@ -42,5 +42,5 @@ let missing = try await agent.nextAction(for: sample(["Music"]))
 precondition(missing.action == .finish)
 print("13 Glide checks passed")
 SWIFT
-swiftc -swift-version 6 -I "$tmp" -L "$tmp" -lCellUse -Xlinker -rpath -Xlinker "$tmp" Examples/CellUseDemo/GlideAgent.swift "$tmp/main.swift" -o "$tmp/check"
+swiftc -swift-version 6 -I "$tmp" -L "$tmp" -lCellUse -Xlinker -rpath -Xlinker "$tmp" Examples/CellUseDemo/{GlideAgent,SecureHTTP}.swift "$tmp/main.swift" -o "$tmp/check"
 "$tmp/check"

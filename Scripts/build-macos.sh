@@ -12,6 +12,8 @@ done
 # build-number line, which makes xcodebuild crash under pipefail.
 xcodebuild -version | grep -E '^Xcode 27(\.|$)' >/dev/null || { echo 'Select Xcode 27 with xcode-select.' >&2; exit 1; }
 python3 Scripts/test-bootstrap.py
+bash Scripts/test-secure-http.sh
+bash Scripts/test-login.sh
 python3 Scripts/bootstrap.py
 export RUSTUP_TOOLCHAIN=1.95.0
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal

@@ -78,7 +78,7 @@ actor GlideAgent: PhoneAgent {
             request.setValue("Bearer " + key, forHTTPHeaderField:"Authorization")
             request.setValue("application/json", forHTTPHeaderField:"Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await GlideSecureHTTP.visionSession.data(for: request)
             try Task.checkCancellation()
             guard let status = (response as? HTTPURLResponse)?.statusCode, status == 200 else {
                 throw Failure.http((response as? HTTPURLResponse)?.statusCode ?? 0)

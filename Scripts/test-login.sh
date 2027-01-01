@@ -21,8 +21,15 @@ import Foundation
         }
         let grant = try await session.wait {
             Task {
-                for (token,code) in [("unrelated","wrong"),(state,"fixture")] {
-                    let callback = URL(string:BrowserLogin.redirect+"?state="+token+"&code="+code)!
+                let queries = [
+                    "?state=unrelated&code=wrong",
+                    "?state="+state+"&state="+state+"&code=duplicate-state",
+                    "?state="+state+"&code=wrong&code=duplicate",
+                    "?state="+state+"&code=wrong&error=access_denied",
+                    "?state="+state+"&code=fixture"
+                ]
+                for query in queries {
+                    let callback = URL(string:BrowserLogin.redirect+query)!
                     _ = try? await URLSession.shared.data(from:callback)
                 }
             }
@@ -33,5 +40,5 @@ import Foundation
     }
 }
 SWIFT
-swiftc -swift-version 6 Examples/CellUseDemo/{GlideAccount,AccountUsage,BrowserLogin}.swift "$tmp/check.swift" -o "$tmp/check"
+swiftc -swift-version 6 Examples/CellUseDemo/{GlideAccount,AccountUsage,BrowserLogin,SecureHTTP}.swift "$tmp/check.swift" -o "$tmp/check"
 "$tmp/check"
